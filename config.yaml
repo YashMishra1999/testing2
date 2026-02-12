@@ -1,0 +1,11 @@
+exporters:
+  weaviate:
+    endpoint: "http://localhost:8080"
+    class: "MiradorAggregate"
+
+pipelines:
+  logs:
+    receivers: []          # ❌ remove otlpgrpc
+    processors: [summarizer]
+    exporters: [weaviate]
+

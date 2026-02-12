@@ -16,35 +16,12 @@ import (
 )
 
 // Receiver consumes messages from Apache Pulsar and forwards them as model.Envelope.
-// Supported kinds:
-//   - "metrics":   OTLP ExportMetricsServiceRequest
-//   - "traces":    OTLP ExportTracesServiceRequest
-//   - "prom_rw":   Prometheus Remote Write (prompb.WriteRequest)
-//   - "json_logs": JSON payload per message (or NDJSON if extra.ndjson = true)
-//
-// Config mapping (config.ReceiverCfg):
-//   - Endpoint OR Brokers[0]  => Pulsar serviceURL (e.g., pulsar://host:6650, pulsar+ssl://host:6651)
-//   - Topic                   => topic to subscribe
-//   - Group                   => subscription name
-//   - Extra:
-//     ndjson: bool (default false)          // split messages by newline for json_logs
-//     subscription_type: string             // "exclusive" | "shared" | "failover" | "key_shared" (default "shared")
-//     auth_token: string                    // static token
-//     auth_token_file: string               // read token from file (if auth_token empty)
-//     tls_allow_insecure: bool              // default false
-//     tls_trust_certs_file: string          // path to CA bundle for TLS
-//     message_chan_buffer: int              // consumer buffer (default 32)
-//     receiver_queue_size: int              // prefetch queue per consumer (default 1000)
-//     kind: string                          // override of constructor kind
 type Receiver struct {
-	serviceURL string
-	topic      string
-	subName    string
-	kind       string
-
-	ndjson bool
-
-	// Pulsar client/consumer options
+	serviceURL        string
+	topic             string
+	subName           string
+	kind              string
+	ndjson            bool
 	subType           ps.SubscriptionType
 	authToken         string
 	authTokenFile     string
@@ -56,24 +33,20 @@ type Receiver struct {
 
 // New builds a Pulsar receiver. 'kind' should be "metrics" | "traces" | "prom_rw" | "json_logs".
 func New(rc config.ReceiverCfg, kind string) *Receiver {
-	// serviceURL: prefer rc.Endpoint if set; else first Brokers entry (kept for parity with other receivers)
 	svc := strings.TrimSpace(rc.Endpoint)
 	if svc == "" && len(rc.Brokers) > 0 {
-		svc = strings.TrimSpace(rc.Brokers[0]) // e.g., pulsar://pulsar:6650
+		svc = strings.TrimSpace(rc.Brokers[0])
 	}
 
-	// Kind override via extra.kind if present
 	if v, ok := rc.Extra["kind"].(string); ok && v != "" {
 		kind = v
 	}
 
-	// NDJSON splitting for json_logs
 	ndjson := false
 	if v, ok := rc.Extra["ndjson"].(bool); ok {
 		ndjson = v
 	}
 
-	// Subscription type
 	subType := ps.Shared
 	if s, ok := rc.Extra["subscription_type"].(string); ok && s != "" {
 		switch strings.ToLower(strings.TrimSpace(s)) {
@@ -88,7 +61,6 @@ func New(rc config.ReceiverCfg, kind string) *Receiver {
 		}
 	}
 
-	// Auth / TLS
 	authToken := ""
 	if s, ok := rc.Extra["auth_token"].(string); ok {
 		authToken = s
@@ -118,7 +90,7 @@ func New(rc config.ReceiverCfg, kind string) *Receiver {
 	return &Receiver{
 		serviceURL:        svc,
 		topic:             rc.Topic,
-		subName:           rc.Group, // mirrors Kafka group → Pulsar subscription name
+		subName:           rc.Group,
 		kind:              normalizeKind(kind),
 		ndjson:            ndjson,
 		subType:           subType,
@@ -136,13 +108,13 @@ func (r *Receiver) Start(ctx context.Context, out chan<- model.Envelope) error {
 		return errors.New("pulsar receiver: missing serviceURL, topic, or subscription name")
 	}
 
+	// FIX: Field was AllowTLSInsecureConnection, updated to TLSAllowInsecureConnection
 	cliOpts := ps.ClientOptions{
 		URL:                        r.serviceURL,
-		AllowTLSInsecureConnection: r.tlsAllowInsecure,
+		TLSAllowInsecureConnection: r.tlsAllowInsecure,
 		TLSTrustCertsFilePath:      r.tlsTrustCertsPath,
 	}
 
-	// Authentication
 	if r.authToken != "" {
 		cliOpts.Authentication = ps.NewAuthenticationToken(r.authToken)
 	} else if r.authTokenFile != "" {
@@ -156,10 +128,9 @@ func (r *Receiver) Start(ctx context.Context, out chan<- model.Envelope) error {
 	defer client.Close()
 
 	consOpts := ps.ConsumerOptions{
-		Topic:            r.topic,
-		SubscriptionName: r.subName,
-		Type:             r.subType,
-		// Buffer sizes
+		Topic:             r.topic,
+		SubscriptionName:  r.subName,
+		Type:              r.subType,
 		MessageChannel:    make(chan ps.ConsumerMessage, r.msgChanBuffer),
 		ReceiverQueueSize: r.receiverQueueSize,
 	}
@@ -172,7 +143,6 @@ func (r *Receiver) Start(ctx context.Context, out chan<- model.Envelope) error {
 
 	log.Printf("[pulsar/%s] consuming topic=%s subscription=%s url=%s", r.kind, r.topic, r.subName, r.serviceURL)
 
-	// Receive loop using the consumer's MessageChannel to avoid blocking Receive calls.
 	msgCh := consumer.Chan()
 
 	for {
@@ -182,7 +152,6 @@ func (r *Receiver) Start(ctx context.Context, out chan<- model.Envelope) error {
 
 		case cm, ok := <-msgCh:
 			if !ok {
-				// channel closed (consumer closed); exit gracefully
 				return nil
 			}
 			msg := cm.Message
@@ -193,7 +162,6 @@ func (r *Receiver) Start(ctx context.Context, out chan<- model.Envelope) error {
 			case "json_logs":
 				if r.ndjson {
 					sc := bufio.NewScanner(bytes.NewReader(msg.Payload()))
-					// allow long lines (up to ~10MB)
 					buf := make([]byte, 0, 64*1024)
 					sc.Buffer(buf, 10*1024*1024)
 					for sc.Scan() {
@@ -252,15 +220,12 @@ func (r *Receiver) Start(ctx context.Context, out chan<- model.Envelope) error {
 				}
 
 			default:
-				// Fallback to metrics to match kafka receiver’s behavior
 				select {
 				case out <- model.Envelope{Kind: model.KindMetrics, Bytes: msg.Payload(), Attrs: attrs, TSUnix: ts}:
 				default:
 					log.Printf("[pulsar/%s] dropping message due to backpressure", r.kind)
 				}
 			}
-
-			// Ack regardless of downstream backpressure to avoid redelivery loops.
 			consumer.Ack(msg)
 		}
 	}

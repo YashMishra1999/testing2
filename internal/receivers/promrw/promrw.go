@@ -22,23 +22,14 @@ import (
 )
 
 // Receiver implements a Prometheus Remote Write-compatible HTTP endpoint.
-// Default path: POST /api/v1/write
-// Content-Type: application/x-protobuf
-// Content-Encoding: snappy | gzip | (none)
-//
-// It forwards the *decompressed* protobuf bytes of prompb.WriteRequest as
-// model.Envelope{Kind: model.KindPromRW, Bytes: <raw protobuf>}.
 type Receiver struct {
-	endpoint       string // host:port, e.g. ":19291"
-	path           string // default "/api/v1/write"
-
-	// Limits / timeouts
+	endpoint     string
+	path         string
 	maxBodyBytes int64
 	readTimeout  time.Duration
 	writeTimeout time.Duration
 	idleTimeout  time.Duration
 
-	// TLS / mTLS
 	tlsEnabled        bool
 	tlsCertFile       string
 	tlsKeyFile        string
@@ -46,19 +37,6 @@ type Receiver struct {
 	requireClientCert bool
 }
 
-// New builds a Prometheus Remote Write receiver.
-//
-// Supported rc.Extra keys:
-//   - path: string (default "/api/v1/write")
-//   - max_body_bytes: int (default 16*1024*1024)
-//   - read_timeout_ms: int (default 30000)
-//   - write_timeout_ms: int (default 30000)
-//   - idle_timeout_ms: int (default 120000)
-//   - tls.enabled: bool
-//   - tls.cert_file: string
-//   - tls.key_file: string
-//   - tls.client_ca_file: string
-//   - tls.require_client_cert: bool
 func New(rc config.ReceiverCfg) *Receiver {
 	path := "/api/v1/write"
 	if s, ok := rc.Extra["path"].(string); ok && strings.TrimSpace(s) != "" {
@@ -110,8 +88,6 @@ func New(rc config.ReceiverCfg) *Receiver {
 	}
 }
 
-// Start launches the HTTP server and forwards requests into the pipeline.
-// It responds 200 OK as soon as the body is read (backpressure-safe).
 func (r *Receiver) Start(ctx context.Context, out chan<- model.Envelope) error {
 	addr := r.endpoint
 	if strings.TrimSpace(addr) == "" {
@@ -119,23 +95,18 @@ func (r *Receiver) Start(ctx context.Context, out chan<- model.Envelope) error {
 	}
 
 	mux := http.NewServeMux()
-	// Health
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
-	// Remote Write
 	mux.HandleFunc(r.path, func(w http.ResponseWriter, req *http.Request) {
 		if req.Method != http.MethodPost {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
 
-		// Bound body
 		var reader io.Reader = http.MaxBytesReader(w, req.Body, r.maxBodyBytes)
 		defer req.Body.Close()
 
-		// Decode based on Content-Encoding (Prom typically sends "snappy")
 		encoding := strings.ToLower(req.Header.Get("Content-Encoding"))
 
-		// If gzip first, unwrap to get the (possibly snappy) inner body.
 		if strings.Contains(encoding, "gzip") {
 			gr, err := gzip.NewReader(reader)
 			if err != nil {
@@ -144,7 +115,6 @@ func (r *Receiver) Start(ctx context.Context, out chan<- model.Envelope) error {
 			}
 			defer gr.Close()
 			reader = gr
-			// fallthrough: the inner stream may still be snappy-compressed or raw protobuf
 			encoding = strings.ReplaceAll(encoding, "gzip", "")
 		}
 
@@ -154,7 +124,6 @@ func (r *Receiver) Start(ctx context.Context, out chan<- model.Envelope) error {
 			return
 		}
 
-		// Some senders omit Content-Encoding but still send snappy -> try to detect.
 		decompressed := body
 		if strings.Contains(encoding, "snappy") || looksSnappy(body) {
 			decompressed, err = snappy.Decode(nil, body)
@@ -164,10 +133,9 @@ func (r *Receiver) Start(ctx context.Context, out chan<- model.Envelope) error {
 			}
 		}
 
-		// Non-blocking forward (drop on backpressure, but still 200 OK)
 		env := model.Envelope{
 			Kind:   model.KindPromRW,
-			Bytes:  decompressed,      // raw prompb.WriteRequest
+			Bytes:  decompressed,
 			Attrs:  extractPromHeaders(req),
 			TSUnix: time.Now().Unix(),
 		}
@@ -177,7 +145,6 @@ func (r *Receiver) Start(ctx context.Context, out chan<- model.Envelope) error {
 			log.Printf("[promrw] dropping request due to backpressure")
 		}
 
-		// Remote Write expects 200 OK on success.
 		w.WriteHeader(http.StatusOK)
 	})
 
@@ -209,7 +176,7 @@ func (r *Receiver) Start(ctx context.Context, out chan<- model.Envelope) error {
 	go func() {
 		var serveErr error
 		if r.tlsEnabled {
-			serveErr = srv.ServeTLS(ln, "", "") // certs from TLSConfig
+			serveErr = srv.ServeTLS(ln, "", "")
 		} else {
 			serveErr = srv.Serve(ln)
 		}
@@ -242,7 +209,8 @@ func (r *Receiver) buildTLS() (*tls.Config, error) {
 		MinVersion:   tls.VersionTLS12,
 		Certificates: []tls.Certificate{cert},
 	}
-	if r.tlsClientCAFile != "", {
+    // Fixed: Removed stray comma after r.tlsClientCAFile != ""
+	if r.tlsClientCAFile != "" {
 		pem, err := os.ReadFile(r.tlsClientCAFile)
 		if err != nil {
 			return nil, err
@@ -261,33 +229,27 @@ func (r *Receiver) buildTLS() (*tls.Config, error) {
 	return cfg, nil
 }
 
-// looksSnappy heuristically detects Prometheus-style snappy frames when the header is missing.
 func looksSnappy(b []byte) bool {
-	// Prom remote write uses snappy block format; small heuristic:
-	// Try a quick decode of the first few bytes without allocating huge memory.
 	if len(b) < 8 {
 		return false
 	}
-	// snappy.Decode will error quickly if not snappy; keep this fast path tiny.
 	_, err := snappy.Decode(nil, b[:min(len(b), 256)])
 	return err == nil
 }
 
 func extractPromHeaders(req *http.Request) map[string]string {
 	m := map[string]string{}
-	// Common headers to preserve in attrs (useful for routing/tenancy)
 	if v := req.Header.Get("X-Prometheus-Remote-Write-Version"); v != "" {
 		m["promrw.version"] = v
 	}
 	if v := req.Header.Get("X-Prometheus-Scrape-Timeout-Seconds"); v != "" {
 		m["promrw.scrape_timeout_s"] = v
 	}
-	// Often used for tenancy/auth (forward if set)
 	if v := req.Header.Get("X-Scope-OrgID"); v != "" {
 		m["org_id"] = v
 	}
 	if v := req.Header.Get("Authorization"); v != "" {
-		m["authorization"] = v // consider masking in logs
+		m["authorization"] = v
 	}
 	return m
 }
@@ -321,6 +283,8 @@ func nestedBool(m map[string]any, k1, k2 string) (bool, bool) {
 }
 
 func min(a, b int) int {
-	if a < b { return a }
+	if a < b {
+		return a
+	}
 	return b
 }

@@ -40,10 +40,7 @@ type Exporter interface {
 	Start(ctx context.Context, in <-chan model.Aggregate) error
 }
 
-// BuildAndRun builds all configured pipelines and runs them until ctx is canceled.
-// Each pipeline is built independently with its own goroutines.
 func BuildAndRun(ctx context.Context, cfg *config.Config) error {
-	// Build receiver/processor/exporter factories from config
 	rxFactory, err := buildReceivers(cfg)
 	if err != nil {
 		return err
@@ -74,7 +71,6 @@ func BuildAndRun(ctx context.Context, cfg *config.Config) error {
 		}()
 	}
 
-	// Wait for all pipelines; if any error was reported, return the first.
 	done := make(chan struct{})
 	go func() { wg.Wait(); close(done) }()
 
@@ -83,7 +79,6 @@ func BuildAndRun(ctx context.Context, cfg *config.Config) error {
 		<-done
 		return nil
 	case err := <-errCh:
-		// cancel remaining work if any error occurs
 		<-done
 		return err
 	}
@@ -99,7 +94,6 @@ func runSinglePipeline(
 ) error {
 	log.Printf("[pipeline:%s] starting", name)
 
-	// Stage 1: Receivers
 	rxOut := make(chan model.Envelope)
 	for _, rkey := range pl.Receivers {
 		r, ok := rxFactory[rkey]
@@ -113,7 +107,6 @@ func runSinglePipeline(
 		}(rkey, r)
 	}
 
-	// Stage 2..N: Processors
 	var inAny <-chan any = envelopeToAny(rxOut)
 	for _, pkey := range pl.Processors {
 		p, ok := procFactory[pkey]
@@ -130,9 +123,7 @@ func runSinglePipeline(
 		inAny = outAny
 	}
 
-	// Stage N+1: Exporters (fan-out)
 	finalAgg := make(chan model.Aggregate)
-	// bridge: any -> aggregate
 	go func() {
 		defer close(finalAgg)
 		for v := range inAny {
@@ -142,7 +133,6 @@ func runSinglePipeline(
 		}
 	}()
 
-	// Fan-out to all exporters
 	if len(pl.Exporters) == 0 {
 		log.Printf("[pipeline:%s] no exporters; aggregates will be dropped", name)
 	} else {
@@ -165,7 +155,6 @@ func runSinglePipeline(
 			}(ekey, e, ch)
 		}
 
-		// Dispatcher reads finalAgg and broadcasts to each exporter input
 		go func() {
 			defer func() {
 				for _, ch := range expInputs {
@@ -183,7 +172,6 @@ func runSinglePipeline(
 			}
 		}()
 
-		// Wait for exporters to finish when context is canceled and finalAgg drained
 		go func() {
 			<-ctx.Done()
 			expWg.Wait()
@@ -191,13 +179,11 @@ func runSinglePipeline(
 		}()
 	}
 
-	// Block until context canceled
 	<-ctx.Done()
 	log.Printf("[pipeline:%s] stopped", name)
 	return nil
 }
 
-// envelopeToAny converts a typed channel to a generic any channel for processor chaining.
 func envelopeToAny(in <-chan model.Envelope) <-chan any {
 	out := make(chan any)
 	go func() {
@@ -209,8 +195,6 @@ func envelopeToAny(in <-chan model.Envelope) <-chan any {
 	return out
 }
 
-// ---- Factory builders ----
-
 func buildReceivers(cfg *config.Config) (map[string]Receiver, error) {
 	rx := make(map[string]Receiver, len(cfg.Receivers))
 	for key, rc := range cfg.Receivers {
@@ -221,7 +205,6 @@ func buildReceivers(cfg *config.Config) (map[string]Receiver, error) {
 		case "otlphttp":
 			r = otlphttp.New(rc)
 		case "kafka":
-			// Default kind "metrics" unless overridden via Extra["kind"]
 			kind := "metrics"
 			if v, ok := rc.Extra["kind"].(string); ok && v != "" {
 				kind = v
@@ -236,7 +219,6 @@ func buildReceivers(cfg *config.Config) (map[string]Receiver, error) {
 		case "promremotewrite", "promrw":
 			r = promrw.New(rc)
 		case "jsonlogs":
-			// Subtype via rc.Name: "http" or "kafka"
 			switch rc.Name {
 			case "http":
 				r = jl.NewHTTP(rc)
@@ -261,7 +243,14 @@ func buildProcessors(cfg *config.Config) (map[string]Processor, error) {
 		case "spanmetrics":
 			p = spanmetrics.New(pc)
 		case "summarizer":
-			p = summarizer.New(pc)
+			// Fix: Match single-return New() and extract interval
+			interval := 60.0
+			if v, ok := pc.Extra["interval"].(float64); ok {
+				interval = v
+			} else if v, ok := pc.Extra["interval"].(int); ok {
+				interval = float64(v)
+			}
+			p = summarizer.New(interval)
 		case "iforest":
 			p = iforest.New(pc)
 		case "vectorizer":
